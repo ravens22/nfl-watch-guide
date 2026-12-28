@@ -15,6 +15,7 @@ ESPN の公開データ(APIキー不要・無料)から NFL の試合を取得�
 
 出力: index.html(単一ファイル・自己完結)
 キャッシュ: data/games_<year>.json(確定した試合は再取得しない)
+チーム詳細: data/teams/<year>/<略称>.js(略称クリック時にページが読み込む戦績・選手スタッツ)
 """
 
 import argparse
@@ -24,16 +25,20 @@ import json
 import os
 import random
 import sys
+import time
 import urllib.request
 import urllib.error
 
 BASE = "https://site.api.espn.com/apis/site/v2/sports/football/nfl"
+STATS_BASE = "https://site.web.api.espn.com/apis/site/v2/sports/football/nfl"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(HERE, "data")
+TEAM_DIR = os.path.join(DATA_DIR, "teams")
 OUT_HTML = os.path.join(HERE, "index.html")
 UA = {"User-Agent": "curl/8.4.0"}  # ESPN の WAF は素っ気ない/一部の UA を弾くため curl 相当を使用
 
 PIN_TEAM = "SF"  # 49ers を最上段固定
+TEAM_PAST_SEASONS = 3  # チーム詳細で選べる過去シーズン数(今季は別途必ず含む)
 
 # NFL 地区マップ(ESPN 略称ベース)。地区対決判定に使用。
 DIVISIONS = {
@@ -417,6 +422,167 @@ def collect_season(year, max_workers=8, verbose=True, live=None):
 
 
 # ---------------------------------------------------------------------------
+# チーム詳細(戦績・選手スタッツ)
+# ---------------------------------------------------------------------------
+# (ESPN のグループ名, タブ名, 初期ソート列, [(ESPN のカテゴリ.項目, 列名, 説明), ...])
+TEAM_CATS = [
+    ("passing", "パス", "YDS", [
+        ("general.gamesPlayed", "GP", "出場試合"), ("passing.completions", "CMP", "パス成功"),
+        ("passing.passingAttempts", "ATT", "パス試投"), ("passing.completionPct", "CMP%", "成功率"),
+        ("passing.passingYards", "YDS", "獲得ヤード"), ("passing.yardsPerPassAttempt", "AVG", "1試投平均"),
+        ("passing.passingYardsPerGame", "YDS/G", "1試合平均"), ("passing.longPassing", "LNG", "最長"),
+        ("passing.passingTouchdowns", "TD", "タッチダウン"), ("passing.interceptions", "INT", "被インターセプト"),
+        ("passing.sacks", "SACK", "被サック"), ("passing.adjQBR", "QBR", "ESPN QBR"),
+        ("passing.QBRating", "RTG", "パサーレーティング")]),
+    ("rushing", "ラン", "YDS", [
+        ("general.gamesPlayed", "GP", "出場試合"), ("rushing.rushingAttempts", "CAR", "ラン回数"),
+        ("rushing.rushingYards", "YDS", "獲得ヤード"), ("rushing.yardsPerRushAttempt", "AVG", "1回平均"),
+        ("rushing.rushingYardsPerGame", "YDS/G", "1試合平均"), ("rushing.longRushing", "LNG", "最長"),
+        ("rushing.rushingBigPlays", "20+", "20ヤード以上"), ("rushing.rushingTouchdowns", "TD", "タッチダウン"),
+        ("rushing.rushingFumbles", "FUM", "ファンブル"), ("rushing.rushingFumblesLost", "LST", "ファンブルロスト"),
+        ("rushing.rushingFirstDowns", "FD", "ファーストダウン")]),
+    ("receiving", "レシーブ", "YDS", [
+        ("general.gamesPlayed", "GP", "出場試合"), ("receiving.receptions", "REC", "捕球"),
+        ("receiving.receivingTargets", "TGT", "ターゲット"), ("receiving.receivingYards", "YDS", "獲得ヤード"),
+        ("receiving.yardsPerReception", "AVG", "1捕球平均"), ("receiving.receivingYardsPerGame", "YDS/G", "1試合平均"),
+        ("receiving.longReception", "LNG", "最長"), ("receiving.receivingBigPlays", "20+", "20ヤード以上"),
+        ("receiving.receivingTouchdowns", "TD", "タッチダウン"),
+        ("receiving.receivingYardsAfterCatch", "YAC", "捕球後ヤード"),
+        ("receiving.receivingFirstDowns", "FD", "ファーストダウン")]),
+    ("defensive", "守備", "TOT", [
+        ("general.gamesPlayed", "GP", "出場試合"), ("defensive.totalTackles", "TOT", "タックル計"),
+        ("defensive.soloTackles", "SOLO", "単独タックル"), ("defensive.assistTackles", "AST", "アシストタックル"),
+        ("defensive.sacks", "SACK", "サック"), ("defensive.tacklesForLoss", "TFL", "ロスタックル"),
+        ("defensive.passesDefended", "PD", "パスディフェンス"),
+        ("defensiveInterceptions.interceptions", "INT", "インターセプト"),
+        ("defensiveInterceptions.interceptionTouchdowns", "INT TD", "インターセプトTD"),
+        ("general.fumblesForced", "FF", "ファンブルフォース"), ("general.fumblesRecovered", "FR", "ファンブルリカバー")]),
+    ("kicking", "キック", "FGM", [
+        ("general.gamesPlayed", "GP", "出場試合"), ("kicking.fieldGoalsMade", "FGM", "FG成功"),
+        ("kicking.fieldGoalAttempts", "FGA", "FG試投"), ("kicking.fieldGoalPct", "FG%", "FG成功率"),
+        ("kicking.longFieldGoalMade", "LNG", "最長FG"), ("kicking.fieldGoalsMade50", "50+", "50ヤード以上のFG成功"),
+        ("kicking.extraPointsMade", "XPM", "PAT成功"), ("kicking.extraPointAttempts", "XPA", "PAT試投"),
+        ("kicking.totalKickingPoints", "PTS", "得点")]),
+    ("punting", "パント", "YDS", [
+        ("general.gamesPlayed", "GP", "出場試合"), ("punting.punts", "PUNTS", "パント回数"),
+        ("punting.puntYards", "YDS", "ヤード"), ("punting.grossAvgPuntYards", "AVG", "平均"),
+        ("punting.netAvgPuntYards", "NET", "ネット平均"), ("punting.longPunt", "LNG", "最長"),
+        ("punting.puntsInside20", "IN20", "敵陣20ヤード以内"), ("punting.touchbacks", "TB", "タッチバック")]),
+    ("returning", "リターン", "KR YDS", [
+        ("general.gamesPlayed", "GP", "出場試合"), ("returning.kickReturns", "KR", "キックオフリターン"),
+        ("returning.kickReturnYards", "KR YDS", "KRヤード"), ("returning.yardsPerKickReturn", "KR AVG", "KR平均"),
+        ("returning.longKickReturn", "KR LNG", "KR最長"), ("returning.kickReturnTouchdowns", "KR TD", "KRタッチダウン"),
+        ("returning.puntReturns", "PR", "パントリターン"), ("returning.puntReturnYards", "PR YDS", "PRヤード"),
+        ("returning.yardsPerPuntReturn", "PR AVG", "PR平均"), ("returning.longPuntReturn", "PR LNG", "PR最長"),
+        ("returning.puntReturnTouchdowns", "PR TD", "PRタッチダウン")]),
+]
+
+
+def fetch_retry(url, tries=4):
+    """ESPN のスタッツ API は一時的に 500 を返すことがあるため再試行する。"""
+    for i in range(tries):
+        try:
+            return fetch_json(url)
+        except Exception:
+            if i == tries - 1:
+                raise
+            time.sleep(1.5 * (i + 1))
+
+
+def team_games(abbr, schedule, seasontype):
+    """スケジュールから [{t, w, date, ha, opp, res, pf, pa}] を作る。未消化の試合は res=None。"""
+    games = []
+    for ev in schedule.get("events", []):
+        if int((ev.get("seasonType") or {}).get("type") or 0) != seasontype:
+            continue
+        comp = ev["competitions"][0]
+        me = opp = None
+        for c in comp["competitors"]:
+            if c["team"].get("abbreviation") == abbr:
+                me = c
+            else:
+                opp = c
+        if not me or not opp or opp["team"].get("abbreviation") not in DIVISIONS:
+            continue  # プロボウル・対戦相手未定など
+        wk = int(ev["week"]["number"])
+        g = {"t": seasontype, "w": POST_ROUNDS.get(wk, "wildcard") if seasontype == 3 else wk,
+             "date": ev.get("date"), "tbd": not ev.get("timeValid", True),
+             "ha": "N" if comp.get("neutralSite") else ("H" if me.get("homeAway") == "home" else "A"),
+             "opp": opp["team"]["abbreviation"], "res": None}
+        if comp["status"]["type"].get("name") == "STATUS_FINAL":
+            pf, pa = int(me["score"]["value"]), int(opp["score"]["value"])
+            g.update(res="W" if pf > pa else "L" if pf < pa else "T", pf=pf, pa=pa)
+        games.append(g)
+    return games
+
+
+def team_players(stats):
+    groups = {g["name"]: g.get("leaders", []) for g in stats["results"]}
+    out = {}
+    for name, _label, _sort, cols in TEAM_CATS:
+        rows = []
+        for p in groups.get(name, []):
+            vals = {f"{c['name']}.{x['name']}": x.get("displayValue")
+                    for c in p.get("statistics", []) for x in c.get("stats", [])}
+            a = p["athlete"]
+            rows.append([a["id"], a["displayName"], (a.get("position") or {}).get("abbreviation", ""),
+                         [vals.get(k) for k, _l, _d in cols]])
+        out[name] = rows
+    return out
+
+
+def fetch_team(abbr, year):
+    key = abbr.lower()
+    sched = f"{BASE}/teams/{key}/schedule?season={year}&seasontype="
+    reg, post = fetch_retry(sched + "2"), fetch_retry(sched + "3")
+    stats = fetch_retry(f"{STATS_BASE}/teams/{key}/athletes/statistics?season={year}&seasontype=2")
+    if int(stats["requestedSeason"]["year"]) != year:
+        raise ValueError("要求と異なるシーズンが返された")
+    return {"abbr": abbr, "year": year, "name": stats["team"]["displayName"],
+            "standing": stats["team"].get("standingSummary") or "",
+            "games": team_games(abbr, reg, 2) + team_games(abbr, post, 3),
+            "players": team_players(stats)}
+
+
+def collect_teams(cur_year, max_workers=6):
+    """今季 + 過去3季のチーム詳細を書き出し、選択可能な年を返す。
+
+    過去シーズンは "final" 付きで保存済みなら再取得しない。取得に失敗したチームは前回のファイルを残す。
+    """
+    years = [cur_year - i for i in range(TEAM_PAST_SEASONS + 1)]
+
+    def path(abbr, year):
+        return os.path.join(TEAM_DIR, str(year), f"{abbr}.js")
+
+    def is_final(p):
+        if not os.path.exists(p):
+            return False
+        with open(p, encoding="utf-8") as f:
+            return '"final": true' in f.read()
+
+    jobs = [(a, y) for y in years for a in DIVISIONS
+            if y == cur_year or not is_final(path(a, y))]
+    print(f"[teams] {years}: fetching {len(jobs)}", file=sys.stderr)
+
+    def work(job):
+        abbr, year = job
+        try:
+            d = fetch_team(abbr, year)
+        except Exception as e:
+            print(f"  ! {year} {abbr} チーム詳細の取得失敗: {e}", file=sys.stderr)
+            return
+        d["final"] = year < cur_year
+        p = path(abbr, year)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("__nflTeam(" + json.dumps(d, ensure_ascii=False) + ");\n")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+        list(ex.map(work, jobs))
+    return years
+
+
+# ---------------------------------------------------------------------------
 # HTML 生成
 # ---------------------------------------------------------------------------
 def build_data(seasons, current_year, current_type, live=None):
@@ -431,7 +597,10 @@ def build_data(seasons, current_year, current_type, live=None):
 
 def render_html(data):
     payload = json.dumps(data, ensure_ascii=False)
-    return HTML_TEMPLATE.replace("__DATA__", payload)
+    cats = [{"key": k, "label": label, "sort": sort, "cols": [[c, desc] for _k, c, desc in cols]}
+            for k, label, sort, cols in TEAM_CATS]
+    return (HTML_TEMPLATE.replace("__TEAM_CATS__", json.dumps(cats, ensure_ascii=False))
+            .replace("__DATA__", payload))
 
 
 HTML_TEMPLATE = r"""<!doctype html>
@@ -477,6 +646,10 @@ button.seg.pin{border-color:var(--pin)}
 .team{display:flex;align-items:center;gap:7px;min-width:0}
 .team img{width:30px;height:30px;object-fit:contain;flex:none}
 .team .ab{font-weight:700;font-size:.98rem}
+button.ab{background:none;border:0;padding:4px 2px;margin:-4px 0;color:inherit;font-family:inherit;cursor:pointer;
+  text-decoration:underline;text-decoration-color:var(--muted);text-decoration-thickness:1px;text-underline-offset:4px}
+button.ab:hover{color:var(--accent);text-decoration-color:currentColor}
+button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .vs{color:var(--muted);font-size:.72rem;padding:0 2px}
 .date{color:var(--muted);font-size:.72rem;margin-left:auto;text-align:right}
 .stars{font-size:1.02rem;letter-spacing:1px;color:var(--gold)}
@@ -490,6 +663,44 @@ button.seg.pin{border-color:var(--pin)}
 .empty{color:var(--muted);text-align:center;padding:40px 0;font-size:.9rem}
 .foot{color:var(--muted);font-size:.72rem;margin-top:26px;border-top:1px solid var(--line);padding-top:12px}
 .legend{color:var(--muted);font-size:.72rem;margin-top:6px}
+body:has(dialog[open]){overflow:hidden}
+#team{width:min(1000px,100vw - 28px);max-width:none;height:min(860px,100dvh - 40px);max-height:none;padding:0;
+  background:var(--panel2);color:var(--txt);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+#team::backdrop{background:rgba(4,7,14,.72)}
+.tbox{height:100%;display:flex;flex-direction:column}
+.thead{display:flex;align-items:center;gap:12px;padding:14px 16px;border-bottom:1px solid var(--line)}
+.thead img{width:44px;height:44px;object-fit:contain}
+.thead h2{margin:0;font-size:1.1rem;line-height:1.3}
+.tclose{margin-left:auto;flex:none;background:var(--chip);color:var(--txt);border:1px solid var(--line);
+  border-radius:8px;padding:7px 12px;font:inherit;font-size:.8rem;cursor:pointer}
+.tbody{overflow-y:auto;padding:12px 16px 28px;flex:1}
+.tbody h3{font-size:.95rem;margin:22px 0 8px}
+.segs{display:flex;flex-wrap:wrap;gap:6px}
+.sum{display:flex;flex-wrap:wrap;gap:8px 26px;margin:16px 0 0}
+.sum dt{color:var(--muted);font-size:.72rem}
+.sum dd{margin:0;font-size:1.15rem;font-weight:700;font-variant-numeric:tabular-nums}
+.glist{display:grid;grid-template-columns:1fr;column-gap:28px}
+@media(min-width:720px){.glist{grid-template-columns:1fr 1fr}}
+.g{display:grid;grid-template-columns:5.6em 3em 1fr auto;gap:8px;align-items:center;padding:5px 0;
+  border-bottom:1px solid var(--line);font-size:.84rem;font-variant-numeric:tabular-nums}
+.g .m{color:var(--muted);font-size:.74rem}
+.g b{display:inline-block;width:1.4em}
+.g .W{color:#5fd39a}.g .L{color:#ff9b9a}.g .T{color:var(--gold)}
+.tscroll{overflow-x:auto;margin-top:10px;border:1px solid var(--line);border-radius:10px}
+.tscroll table{border-collapse:separate;border-spacing:0;width:100%;font-size:.82rem;font-variant-numeric:tabular-nums}
+.tscroll th,.tscroll td{padding:6px 10px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--line)}
+.tscroll tr:last-child td{border-bottom:0}
+.tscroll th:first-child,.tscroll td:first-child{text-align:left;position:sticky;left:0;background:var(--panel2)}
+.tscroll thead th{background:var(--panel);color:var(--muted);font-weight:600}
+.tscroll thead th:first-child{background:var(--panel);padding-left:10px}
+.tscroll th button{background:none;border:0;padding:0;color:inherit;font:inherit;cursor:pointer}
+.tscroll th[aria-sort] button{color:var(--accent)}
+.tscroll td a{color:var(--txt);text-decoration:none}
+.tscroll td a:hover{color:var(--accent);text-decoration:underline}
+.pos{color:var(--muted);font-size:.72rem;margin-left:6px}
+.gloss{color:var(--muted);font-size:.72rem;margin-top:8px}
+@media(max-width:600px){#team{width:100vw;height:100dvh;border:0;border-radius:0;margin:0}
+  .tscroll td:first-child{max-width:150px;overflow:hidden;text-overflow:ellipsis}}
 </style>
 </head>
 <body>
@@ -506,10 +717,16 @@ button.seg.pin{border-color:var(--pin)}
     <div class="row"><span class="lbl">週/ラウンド</span><span id="weekBtns"></span></div>
   </div>
   <div class="legend">⭐️=総合おすすめ度(プレイオフ影響度・地区順位・得点・接戦度・逆転を合成)。
-    <span style="color:#ff9b9a">赤枠</span>=49ers は評価に関わらず最上段固定。勝敗・スコアは表示していません(ネタバレ防止)。</div>
+    <span style="color:#ff9b9a">赤枠</span>=49ers は評価に関わらず最上段固定。勝敗・スコアは表示していません(ネタバレ防止)。<br>
+    チーム略称をクリックすると、そのチームの戦績と選手スタッツを表示します(<b>勝敗・スコアのネタバレを含みます</b>)。</div>
   <div class="cards" id="cards"></div>
   <div class="foot" id="foot"></div>
 </div>
+<dialog id="team" aria-labelledby="tname"><div class="tbox">
+  <div class="thead"><img id="tlogo" alt=""><h2 id="tname"></h2>
+    <button class="tclose" id="tclose">閉じる</button></div>
+  <div class="tbody" id="tbody"></div>
+</div></dialog>
 
 <script>
 const DATA = __DATA__;
@@ -608,9 +825,9 @@ function cardEl(g){
   if(g.pinned){const f=document.createElement("div");f.className="pinflag";f.textContent="49ers";c.appendChild(f);}
   const match=document.createElement("div");match.className="match";
   match.innerHTML =
-    '<div class="team"><img src="'+g.away.logo+'" onerror="this.style.display=\'none\'"><span class="ab">'+g.away.abbr+'</span></div>'+
+    '<div class="team"><img src="'+g.away.logo+'" onerror="this.style.display=\'none\'">'+teamBtn(g.away.abbr)+'</div>'+
     '<span class="vs">@</span>'+
-    '<div class="team"><img src="'+g.home.logo+'" onerror="this.style.display=\'none\'"><span class="ab">'+g.home.abbr+'</span></div>'+
+    '<div class="team"><img src="'+g.home.logo+'" onerror="this.style.display=\'none\'">'+teamBtn(g.home.abbr)+'</div>'+
     '<span class="date">'+fmtDate(g.date)+'</span>';
   c.appendChild(match);
   const st=document.createElement("div");st.className="stars";st.innerHTML=starStr(g.stars);c.appendChild(st);
@@ -640,6 +857,129 @@ function selectSeason(y){
   render();
 }
 
+// ---- チーム詳細(戦績・選手スタッツ) ----
+const TEAM_CATS = __TEAM_CATS__;
+const teamStore = {};   // "2026/SF" -> data(data/teams/ 以下の各ファイルが __nflTeam() で登録)
+window.__nflTeam = d => { teamStore[d.year+"/"+d.abbr]=d; };
+const tstate = {abbr:null, year:null, cat:"passing", sort:null, desc:true};
+const dlg = document.getElementById("team");
+
+function el(tag,cls,text){
+  const e=document.createElement(tag); if(cls) e.className=cls;
+  if(text!=null) e.textContent=text; return e;
+}
+function teamBtn(abbr){
+  return '<button class="ab" data-team="'+abbr+'" aria-haspopup="dialog" title="'+abbr+' の戦績・スタッツを見る(ネタバレあり)">'+abbr+'</button>';
+}
+function loadTeam(year,abbr){
+  const key=year+"/"+abbr;
+  if(teamStore[key]) return Promise.resolve(teamStore[key]);
+  return new Promise((ok,ng)=>{
+    const s=document.createElement("script");
+    s.src="data/teams/"+key+".js?v="+encodeURIComponent(DATA.generatedAt);
+    s.onload=()=>{s.remove(); teamStore[key]?ok(teamStore[key]):ng();};
+    s.onerror=()=>{s.remove(); ng();};
+    document.head.appendChild(s);
+  });
+}
+function openTeam(abbr){
+  tstate.abbr=abbr; tstate.year=DATA.currentSeason;
+  if(!dlg.open) dlg.showModal();
+  showTeam();
+  document.getElementById("tbody").scrollTop=0;
+}
+async function showTeam(){
+  const {abbr,year}=tstate, body=document.getElementById("tbody");
+  const logo=document.getElementById("tlogo");
+  logo.src="https://a.espncdn.com/i/teamlogos/nfl/500/"+abbr.toLowerCase()+".png";
+  document.getElementById("tname").textContent=abbr;
+  let d=null;
+  try{ d=await loadTeam(year,abbr); }catch(e){}
+  if(tstate.abbr!==abbr||tstate.year!==year) return;  // 読み込み中に別のチーム・年へ切り替わった
+  body.replaceChildren(seasonSegs());
+  if(!d){ body.append(el("div","empty",year+" シーズンのデータを読み込めませんでした。")); return; }
+  document.getElementById("tname").textContent=d.name;
+  body.append(summaryEl(d), el("h3",null,year+" シーズンの試合"), gamesEl(d),
+    el("h3",null,"選手スタッツ(レギュラーシーズン)"), statsEl(d));
+}
+function segBtn(label,on,fn){
+  const b=el("button","seg"+(on?" on":""),label); b.setAttribute("aria-pressed",on); b.onclick=fn; return b;
+}
+function seasonSegs(){
+  const w=el("div","segs");
+  DATA.teamSeasons.forEach(y=>w.append(segBtn(y+(y===DATA.currentSeason?" 今季":""), y===tstate.year,
+    ()=>{tstate.year=y; showTeam();})));
+  return w;
+}
+function record(gs){
+  const n=r=>gs.filter(g=>g.res===r).length;
+  return n("W")+"-"+n("L")+(n("T")?"-"+n("T"):"");
+}
+function summaryEl(d){
+  const reg=d.games.filter(g=>g.t===2&&g.res), post=d.games.filter(g=>g.t===3&&g.res);
+  const sum=k=>reg.reduce((a,g)=>a+g[k],0);
+  const st=d.standing.match(/^(\d+)\w+ in (.+)$/);
+  const items=[["成績",record(reg)], ["地区順位", st?st[2]+" "+st[1]+"位":d.standing||"-"],
+    ["ホーム",record(reg.filter(g=>g.ha==="H"))], ["アウェイ",record(reg.filter(g=>g.ha==="A"))],
+    ["総得点",sum("pf")], ["総失点",sum("pa")]];
+  const neutral=reg.filter(g=>g.ha==="N");
+  if(neutral.length) items.splice(4,0,["中立地",record(neutral)]);
+  if(post.length) items.push(["ポストシーズン",record(post)]);
+  const dl=el("dl","sum");
+  items.forEach(([k,v])=>{const x=el("div"); x.append(el("dt",null,k),el("dd",null,v)); dl.append(x);});
+  return dl;
+}
+function gamesEl(d){
+  const w=el("div","glist");
+  d.games.forEach(g=>{
+    const r=el("div","g");
+    r.append(el("span","m",g.t===3?ROUND_LABEL[g.w]:"Week "+g.w), el("span","m",g.tbd?"未定":fmtDate(g.date)));
+    const o=el("span"); o.append(el("span","m",g.ha==="A"?"@ ":"vs "));
+    o.insertAdjacentHTML("beforeend",teamBtn(g.opp));
+    if(g.ha==="N") o.append(el("span","m"," 中立地"));
+    const s=el("span");
+    if(g.res) s.append(el("b",g.res,g.res), g.pf+"-"+g.pa); else {s.className="m"; s.textContent="予定";}
+    r.append(o,s); w.append(r);
+  });
+  return w;
+}
+function statsEl(d){
+  const box=el("div"), cat=TEAM_CATS.find(c=>c.key===tstate.cat);
+  const redraw=()=>box.replaceWith(statsEl(d));
+  const segs=el("div","segs");
+  TEAM_CATS.forEach(c=>segs.append(segBtn(c.label,c===cat,()=>{tstate.cat=c.key;tstate.sort=null;tstate.desc=true;redraw();})));
+  box.append(segs);
+  const rows=(d.players[cat.key]||[]).slice();
+  if(!rows.length){ box.append(el("div","empty","記録がありません。")); return box; }
+  const sort=tstate.sort||cat.sort, si=cat.cols.findIndex(c=>c[0]===sort);
+  const num=r=>{const v=parseFloat(String(r[3][si]??"").replace(/,/g,"")); return isNaN(v)?-Infinity:v;};
+  rows.sort((a,b)=>{const x=num(a),y=num(b); return x===y?0:(tstate.desc?y-x:x-y);});
+  const table=el("table"), hr=el("tr"), tb=el("tbody"), th=el("thead");
+  hr.append(el("th",null,"選手"));
+  cat.cols.forEach(([c,desc])=>{
+    const h=el("th"), b=el("button",null,c+(c===sort?(tstate.desc?" ▼":" ▲"):"")); b.title=desc;
+    if(c===sort) h.setAttribute("aria-sort",tstate.desc?"descending":"ascending");
+    b.onclick=()=>{tstate.desc = c===sort ? !tstate.desc : true; tstate.sort=c; redraw();};
+    h.append(b); hr.append(h);
+  });
+  rows.forEach(([id,name,pos,vals])=>{
+    const tr=el("tr"), td=el("td"), a=el("a",null,name);
+    a.href="https://www.espn.com/nfl/player/_/id/"+id; a.target="_blank"; a.rel="noopener";
+    td.append(a,el("span","pos",pos)); tr.append(td);
+    vals.forEach(v=>tr.append(el("td",null,v??"-")));
+    tb.append(tr);
+  });
+  th.append(hr); table.append(th,tb);
+  const sc=el("div","tscroll"); sc.append(table);
+  box.append(sc, el("div","gloss",cat.cols.map(([c,desc])=>c+"="+desc).join(" / ")));
+  return box;
+}
+document.addEventListener("click",e=>{
+  const b=e.target.closest("[data-team]"); if(b) openTeam(b.dataset.team);
+});
+document.getElementById("tclose").onclick=()=>dlg.close();
+dlg.addEventListener("click",e=>{ if(e.target===dlg) dlg.close(); });  // 背景クリックで閉じる
+
 // 初期表示: 今季の最新週
 (function init(){
   const cur=DATA.currentSeason;
@@ -668,6 +1008,7 @@ def main():
           file=sys.stderr)
 
     data = build_data(seasons, cur_year, cur_type, live=(cur_year, cur_type, cur_week))
+    data["teamSeasons"] = collect_teams(cur_year)
     html = render_html(data)
     with open(OUT_HTML, "w", encoding="utf-8") as f:
         f.write(html)
